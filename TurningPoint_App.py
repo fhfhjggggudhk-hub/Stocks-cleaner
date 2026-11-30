@@ -1,4 +1,4 @@
-
+#!/usr/bin/env python3
 """
 ক্যান্ডেল স্ক্যানার (আলাদা অ্যাপ): সাপোর্টে প্রাইস রিজেকশন (হ্যামার, ড্রাগনফ্লাই ডোজি) ও বুলিশ এনগালফিং খোঁজে।
 দৈনিক ও সাপ্তাহিক চার্ট, ১-৭ দিনের সুইং ট্রেড। ব্রোকারে কিছু করে না। আর্থিক পরামর্শ নয়।
@@ -246,10 +246,10 @@ def signal(X, i):
     return None
 
 
-def history(X, n):
+def history(X, n, start=210):
     """এই স্টকে আগে সাপোর্টে এই প্যাটার্ন হওয়ার পর কী হয়েছিল (৭ দিন, ২R টার্গেট, স্টপ আগে ধরা)।"""
     res, last = [], -9
-    for i in range(210, n - 7):
+    for i in range(start, n - 7):
         if i - last < 3:
             continue
         s = signal(X, i)
@@ -372,12 +372,12 @@ def read_upload(up):
         return []
 
 
-def bulk(part):
+def bulk(part, period="2y"):
     out = {}
     raw = None
     for attempt in (0, 1):
         try:
-            raw = yf.download([s + ".NS" for s in part], period="2y", interval="1d", group_by="ticker",
+            raw = yf.download([s + ".NS" for s in part], period=period, interval="1d", group_by="ticker",
                               auto_adjust=False, threads=True, progress=False)
             break
         except Exception:
@@ -443,6 +443,98 @@ def checks_for(X, j, sig, vs, wk, extra=None):
     return ch
 
 
+def wk_df(df):
+    return df.resample("W-FRI").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+
+
+def uni(t):
+    """সাপ্তাহিক মোডে 'দিন' কে 'সপ্তাহ' করে।"""
+    for a_, b_ in (("দিনের", "সপ্তাহের"), ("দিনে", "সপ্তাহে"), ("দিন", "সপ্তাহ")):
+        t = t.replace(a_, b_)
+    return t
+
+
+def pivots(arr, lo, hi, kind):
+    out = []
+    for k in range(max(2, lo), hi):
+        w = arr[k - 2:k + 3]
+        if (kind == "low" and arr[k] <= w.min()) or (kind == "high" and arr[k] >= w.max()):
+            out.append(k)
+    return out
+
+
+def equal_lows(X, j, look=40):
+    """আগের ৪০ ক্যান্ডেলে প্রায় সমান দুটো লো (ইকুয়াল লো), যার নিচে বিক্রেতাদের স্টপ জমে থাকে।"""
+    L, a_ = X["L"], float(X["A"][j])
+    pv = pivots(L, j - look, j - 2, "low")
+    for b_ in range(len(pv) - 1, 0, -1):
+        for k in range(b_ - 1, -1, -1):
+            if abs(L[pv[b_]] - L[pv[k]]) <= 0.3 * a_:
+                return float(min(L[pv[b_]], L[pv[k]]))
+    return None
+
+
+def last_lower_high(X, j, look=40):
+    """পতনের ধারার শেষ সুইং হাই।"""
+    pv = pivots(X["H"], j - look, j - 2, "high")
+    return float(X["H"][pv[-1]]) if pv else None
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def hourly(sym):
+    try:
+        d = yf.Ticker(sym + ".NS").history(period="3mo", interval="1h", auto_adjust=False)
+        d = d[["Open", "High", "Low", "Close", "Volume"]].dropna()
+        d.index = pd.to_datetime(d.index).tz_localize(None)
+        return d
+    except Exception:
+        return None
+
+
+def inside(inner, l, h, c, eq, llh, weekly):
+    """প্যাটার্ন ক্যান্ডেলের ভেতরের ছোট ক্যান্ডেল দেখে ক্রেতা সত্যিই এসেছিল কি না যাচাই।"""
+    kind = "দৈনিক" if weekly else "ঘণ্টার"
+    if inner is None or len(inner) < 3:
+        return {"lines": ["ভেতরের %s ক্যান্ডেলের ডেটা পাওয়া যায়নি (Yahoo থেকে আসেনি), তাই এই বিশ্লেষণ করা গেল না।" % kind], "verdict": "অজানা", "rank": 0}
+    rng = max(h - l, 1e-9)
+    li = int(np.argmin(inner.Low.values))
+    after = inner.iloc[li + 1:]
+    swept = bool(eq is not None and l < eq and c > eq)
+    brk = bool(llh is not None and len(after) and (after.Close > llh).any())
+    bounce = bool(len(after) >= 2 and float(after.Close.iloc[0] - after.Open.iloc[0]) >= 0.4 * rng)
+    stall = bool(len(after) >= 3 and float(after.High.iloc[1:].max() - after.Low.iloc[1:].min()) <= 0.35 * rng)
+    lab = (lambda t: t.strftime("%d/%m")) if weekly else (lambda t: t.strftime("%H:%M"))
+    L = ["**কেন দেখি:** একই রকম দেখতে প্যাটার্নের ভেতরে কী ঘটেছিল তা দেখলে বোঝা যায় ক্রেতা সত্যিই এসেছিল কি না। ভেতরে %s %d টা ছোট ক্যান্ডেল দেখা হয়েছে। "
+         "(এই নিয়ম একটা শিক্ষামূলক ভিডিও থেকে নেওয়া। আমরা ইতিহাসে পরীক্ষা করিনি, তাই এটা স্কোরে ধরা হয়নি।)" % (kind, len(inner))]
+    if eq is None:
+        L.append("**প্রশ্ন ১: লিকুইডিটি কার গেল?** ✗ আগের ৪০ ক্যান্ডেলে প্রায় সমান দুটো লো (ইকুয়াল লো) পাওয়া যায়নি। তাই বিক্রেতাদের স্টপ লাগার স্পষ্ট জায়গা ছিল না।")
+    elif swept:
+        L.append("**প্রশ্ন ১: লিকুইডিটি কার গেল?** ✓ ইকুয়াল লো ₹%.2f এর নিচে ছায়া নেমেছে (লো ₹%.2f), তারপর ক্লোজ ওপরে। ওই লো-র নিচে যাদের স্টপলস ছিল সেগুলো লেগে গেছে, তারপরেই দাম উঠেছে।" % (eq, l))
+    else:
+        L.append("**প্রশ্ন ১: লিকুইডিটি কার গেল?** ✗ ইকুয়াল লো ₹%.2f আছে, কিন্তু ক্যান্ডেলের লো ₹%.2f সেটার নিচে নেমে ওপরে ক্লোজ করেনি। লিকুইডিটি নেওয়া হয়নি।" % (eq, l))
+    if llh is None:
+        L.append("**প্রশ্ন ২: স্ট্রাকচার কে ভাঙল?** ✗ পতনের ধারার শেষ সুইং হাই পাওয়া যায়নি।")
+    elif brk:
+        L.append("**প্রশ্ন ২: স্ট্রাকচার কে ভাঙল?** ✓ লো-র পর ভেতরের ছোট ক্যান্ডেল শেষ লোয়ার হাই ₹%.2f এর ওপরে ক্লোজ করেছে। পতনের ধারা ভেঙেছে, ক্রেতারা নিয়ন্ত্রণ নিয়েছে।" % llh)
+    else:
+        mx = float(after.Close.max()) if len(after) else float(inner.Close.iloc[-1])
+        L.append("**প্রশ্ন ২: স্ট্রাকচার কে ভাঙল?** ✗ শেষ লোয়ার হাই ₹%.2f এখনো ভাঙেনি (লো-র পর ভেতরের সর্বোচ্চ ক্লোজ ₹%.2f)। পতনের ধারা এখনো বহাল।" % (llh, mx))
+    L.append("**ভেতরের ক্যান্ডেল (%d টা):** %s। সবচেয়ে নিচের লো হয়েছে %s-এ।" % (
+        len(inner), ", ".join("%s %s" % (lab(t), "সবুজ" if r_.Close >= r_.Open else "লাল") for t, r_ in inner.iterrows()), lab(inner.index[li])))
+    if bounce:
+        L.append("লো-র পরের ছোট ক্যান্ডেল বড় সবুজ: **তীব্র বাউন্স**।" + (" তারপর দাম সরু রেঞ্জে আটকে আছে (**সাইডওয়েজ**)।" if stall else ""))
+    if swept and brk:
+        v, rk, why = "শক্তিশালী", 3, "লিকুইডিটি নেওয়া হয়েছে, তারপর স্ট্রাকচার ভেঙেছে। ক্রেতার আসল জোরের প্রমাণ সবচেয়ে শক্ত। (ভিডিওর হ্যামার ৩ ধরন)"
+    elif swept or brk:
+        v, rk, why = "মাঝারি", 2, "দুটোর একটা মিলেছে, অন্যটা নয়। ক্রেতা এসেছে, কিন্তু পুরো প্রমাণ নেই।"
+    elif bounce and stall:
+        v, rk, why = "দুর্বল", 1, "তীব্র বাউন্সের পর দাম আটকে গেছে। ক্রেতা এসেছিল, কিন্তু আর এগোতে পারেনি। নিশ্চিত হতে পরের ক্যান্ডেলের অপেক্ষা করুন। (ভিডিওর হ্যামার ২ ধরন)"
+    else:
+        v, rk, why = "দুর্বল", 1, "শুধু নেমেছে আর উঠেছে, লিকুইডিটি নেওয়া বা স্ট্রাকচার ভাঙা কিছুই হয়নি। (ভিডিওর হ্যামার ১ ধরন)"
+    L.append("**ভেতরের বিশ্লেষণের রায়: %s।** %s" % (v, why))
+    return {"lines": L, "verdict": v, "rank": rk}
+
+
 def quick(s, df, cfg, stats):
     if df is None or len(df) < 260:
         stats["no_data"] += 1
@@ -450,7 +542,12 @@ def quick(s, df, cfg, stats):
     if df.Close.iloc[-1] * df.Volume.iloc[-21:-1].mean() / 1e7 < cfg["min_turnover_cr"]:
         stats["illiquid"] += 1
         return None
-    X, n = arrays(df), len(df)
+    weekly = cfg.get("tf") == "সাপ্তাহিক"
+    bdf = wk_df(df) if weekly else df
+    if len(bdf) < 70:
+        stats["no_data"] += 1
+        return None
+    X, n = arrays(bdf), len(bdf)
     sig, j = None, n - 1
     for back in (0, 1):
         sig = signal(X, n - 1 - back)
@@ -460,52 +557,76 @@ def quick(s, df, cfg, stats):
     if not sig:
         stats["no_pattern"] += 1
         return None
+    if weekly:
+        sig["level"] = sig["level"].replace("দিনের", "সপ্তাহের")
     wk = weekly_trend(df)
     if cfg["need_trend"] and not (wk and wk["up"]):
         stats["no_trend"] += 1
         return None
-    vs = volume_story(df.iloc[:j + 1])
+    vs = volume_story(bdf.iloc[:j + 1])
     pre = sum(p for _, p, ok, _ in checks_for(X, j, sig, vs, wk) if ok)
-    return dict(sym=s, df=df, X=X, j=j, sig=sig, wk=wk, vs=vs, pre=pre)
+    return dict(sym=s, df=df, bdf=bdf, weekly=weekly, X=X, j=j, sig=sig, wk=wk, vs=vs, pre=pre)
 
 
 def build_full(r, cfg, nifty):
-    s, df, X, j, sig, wk, vs = r["sym"], r["df"], r["X"], r["j"], r["sig"], r["wk"], r["vs"]
-    n = len(df)
+    s, df, bdf, X, j, sig, wk, vs, weekly = r["sym"], r["df"], r["bdf"], r["X"], r["j"], r["sig"], r["wk"], r["vs"], r["weekly"]
+    n = len(bdf)
     m = meta(s)
     de = (m["earn"] - dt.date.today()).days if m["earn"] else None
     sec = sector_view(m["sector"])
     mkt_bad = bool(nifty is not None and nifty.Close.iloc[-1] / nifty.Close.iloc[-6] - 1 < -0.02)
     checks = checks_for(X, j, sig, vs, wk, dict(de=de, mkt_bad=mkt_bad, stance=sec["stance"], hold=cfg["hold_days"]))
     ist = dt.datetime.utcnow() + dt.timedelta(hours=5, minutes=30)
-    live = df.index[-1].date() == ist.date() and ist.weekday() < 5 and (ist.hour, ist.minute) < (15, 30)
+    cd = bdf.index[j].date()
+    if weekly:
+        live = j == n - 1 and (ist.date() < cd or (ist.date() == cd and (ist.hour, ist.minute) < (15, 30)))
+        day = "চলতি সপ্তাহের" if j == n - 1 else "গত সপ্তাহের"
+    else:
+        live = df.index[-1].date() == ist.date() and ist.weekday() < 5 and (ist.hour, ist.minute) < (15, 30)
+        day = "আজকের" if j == n - 1 else "গতকালের"
     d5 = hist5(s)
-    hs = history(arrays(d5), len(d5)) if d5 is not None else {"n": 0, "green": 0, "target": 0, "stop": 0, "none": 0}
-    o, h, l, c, a = (float(X[k][j]) for k in ("O", "H", "L", "C", "A"))
+    empty = {"n": 0, "green": 0, "target": 0, "stop": 0, "none": 0}
+    if d5 is None:
+        hs = empty
+    elif weekly:
+        w5 = wk_df(d5)
+        hs = history(arrays(w5), len(w5), 60) if len(w5) > 80 else empty
+    else:
+        hs = history(arrays(d5), len(d5))
+    o, h, l, c, a_ = (float(X[k][j]) for k in ("O", "H", "L", "C", "A"))
+    if weekly:
+        inner = df.loc[(df.index > bdf.index[j] - pd.Timedelta(days=7)) & (df.index <= bdf.index[j])]
+    else:
+        inner = hourly(s)
+        if inner is not None:
+            inner = inner[inner.index.date == cd]
+    ins = inside(inner, l, h, c, equal_lows(X, j), last_lower_high(X, j), weekly)
     entry = tick(h * 1.001, up=True)
-    stop = tick(sig["lo"] - 0.25 * a)
+    stop = tick(sig["lo"] - 0.25 * a_)
     risk = round(entry - stop, 2)
     target = tick(entry + cfg["target_r"] * risk, up=True)
     qty = int(min(cfg["capital"] * cfg["risk_pct"] / 100 // risk, cfg["capital"] * cfg["max_pos_pct"] / 100 // entry)) if risk > 0 else 0
     ud = vs["ud"]
     buy = 100.0 if ud is None else 100.0 * ud / (1 + ud)
     return dict(sym=s, name=m["name"], sig=sig, names=" + ".join(x for x in (sig["kind"], "এনগালফিং" if sig["eng"] else None) if x),
-                day="আজকের" if j == n - 1 else "গতকালের", date=df.index[j].date(), price=float(X["C"][-1]),
+                day=day, date=cd, price=float(df.Close.iloc[-1]), weekly=weekly, ins=ins,
                 o=o, h=h, l=l, c=c, rng=max(h - l, 1e-9), body=abs(c - o), lw=min(o, c) - l, up=h - max(o, c),
                 vs=vs, wk=wk, checks=checks, score=sum(p for _, p, ok, _ in checks if ok), hist=hs, buy=buy,
                 hl=higher_low(X, j), entry=entry, stop=stop, target=target, risk=risk, qty=qty, live=live,
-                friday=ist.weekday() == 4, df45=df.iloc[-45:], sec=sec)
+                friday=ist.weekday() == 4, df45=bdf.iloc[-45:], sec=sec)
 
 
 def run_scan(symbols, cfg):
     nifty = hist("^NSEI", 30)
+    weekly = cfg.get("tf") == "সাপ্তাহিক"
+    tag = "|W" if weekly else "|D"
     bar, status = st.progress(0.0), st.empty()
     stats = dict(no_data=0, illiquid=0, no_trend=0, no_pattern=0)
     cands = []
     for ci in range(0, len(symbols), BATCH):
         part = symbols[ci:ci + BATCH]
         status.write("ডেটা আনা হচ্ছে: %d–%d / %d" % (ci + 1, ci + len(part), len(symbols)))
-        frames = bulk(part)
+        frames = bulk(part, "5y" if weekly else "2y")
         for s in part:
             r = quick(s, frames.get(s), cfg, stats)
             if r:
@@ -519,11 +640,11 @@ def run_scan(symbols, cfg):
         status.write("বিস্তারিত বিশ্লেষণ: %s (%d/%d)" % (r["sym"], k, len(top)))
         bar.progress(k / max(len(top), 1))
         try:
-            found[r["sym"]] = build_full(r, cfg, nifty)
+            found[r["sym"] + tag] = build_full(r, cfg, nifty)
         except Exception as e:
-            others[r["sym"]] = "বিস্তারিত করা যায়নি (%s)" % e
+            others[r["sym"] + tag] = "বিস্তারিত করা যায়নি (%s)" % e
     for r in rest:
-        others[r["sym"]] = "প্রাথমিক স্কোর %d, %s (সেরা %d টার বাইরে, তাই বিস্তারিত করা হয়নি)" % (r["pre"], r["sig"]["kind"] or "এনগালফিং", cfg["detail_n"])
+        others[r["sym"] + tag] = "প্রাথমিক স্কোর %d, %s (সেরা %d টার বাইরে, তাই বিস্তারিত করা হয়নি)" % (r["pre"], r["sig"]["kind"] or "এনগালফিং", cfg["detail_n"])
     st.session_state.setdefault("scanned", set()).update(symbols)
     tot = st.session_state.setdefault("stats", dict(no_data=0, illiquid=0, no_trend=0, no_pattern=0))
     for k, v in stats.items():
@@ -536,7 +657,7 @@ def run_scan(symbols, cfg):
 def show_stock(p, cfg):
     sg, vs, hs, wk, sym = p["sig"], p["vs"], p["hist"], p["wk"], p["sym"]
     rng = p["rng"]
-    with st.expander("🟢 %s  %s · স্কোর %d · %s" % (sym, rs(p["price"]), p["score"], p["names"]), expanded=p["score"] >= 75):
+    with st.expander("🟢 %s  %s · %sস্কোর %d · %s · ভেতর: %s" % (sym, rs(p["price"]), "[সাপ্তাহিক] " if p["weekly"] else "", p["score"], p["names"], p["ins"]["verdict"]), expanded=p["score"] >= 75):
         st.caption("NSE | %s | %s ক্যান্ডেল (%s)" % (p["name"], p["day"], p["date"]))
         if p["live"]:
             st.warning("বাজার এখনো খোলা: আজকের ক্যান্ডেল ক্লোজ পর্যন্ত বদলাতে পারে। বিকেল ৩:২০-র পরে দেখলে ভরসা বেশি।")
@@ -554,6 +675,8 @@ def show_stock(p, cfg):
         ex = [EXPL[sg["kind"]]] if sg["kind"] in EXPL else []
         if sg["eng"]:
             ex.append(EXPL["এনগালফিং"])
+        entry_txt = ("**কিভাবে ঢুকবেন:** সাপ্তাহিক ক্যান্ডেল দেখেই কিনবেন না। **দৈনিক চার্টে দাম এই সাপ্তাহিক ক্যান্ডেলের হাই (%s) পার করলে তবেই** কিনবেন, না করলে ট্রেড বাদ। সাপ্তাহিক ক্যান্ডেলের স্টপ দূরে থাকে, তাই শেয়ারের সংখ্যা কম হয় আর ট্রেড এক সপ্তাহের বেশিও চলতে পারে।" if p["weekly"]
+                     else "**কিভাবে ঢুকবেন:** ক্যান্ডেল দেখেই কিনবেন না। **পরের দিন দাম এই ক্যান্ডেলের হাই (%s) পার করলে তবেই** কিনবেন। পার না করলে ট্রেড বাদ।") % rs(p["h"])
         secs = [
             ("সারাংশ", [
                 "**%s ক্যান্ডেলে %s ধরা পড়েছে, সাপোর্টে (%s)।**" % (p["day"], p["names"], sg["level"]),
@@ -578,6 +701,7 @@ def show_stock(p, cfg):
                  else "দাম ৩০ সপ্তাহের গড়ের নিচে বা গড়টা নিচমুখী। বড় ছবিতে ট্রেন্ড আপনার পক্ষে নয়, তাই সাবধান।"),
                 "চলতি সপ্তাহের ক্যান্ডেল এখনো শেষ হয়নি, শুক্রবার ক্লোজের পর চূড়ান্ত।"] if wk else ["সাপ্তাহিক ডেটা পর্যাপ্ত নয়।"])),
             ("ভলিউম বিশ্লেষণ: ক্রেতা না বিক্রেতা সক্রিয়", vs["lines"]),
+            ("ক্যান্ডেলের ভেতরে কী হয়েছিল (%s ক্যান্ডেল দিয়ে)" % ("দৈনিক" if p["weekly"] else "ঘণ্টার"), p["ins"]["lines"]),
             ("চেকলিস্ট: কোন শর্ত মিলেছে", ["%s **%s** (%d নম্বর): %s" % ("✓" if ok else "✗", t_, pts, d) for t_, pts, ok, d in p["checks"]]
              + ["**মোট: %d/১০০।** ৭৫ বা তার বেশি শক্তিশালী, ৫৫ থেকে ৭৪ মাঝারি, তার নিচে দুর্বল।" % p["score"]]),
             ("এই স্টকের নিজের ইতিহাস", ([
@@ -587,20 +711,27 @@ def show_stock(p, cfg):
                 "• স্টপে আগে লেগেছে: **%d বার (%.0f%%)**, কোনোটাই না: %d বার" % (hs["stop"], 100 * hs["stop"] / hs["n"], hs["none"]),
                 "২R লক্ষ্যে লাভ-লোকসান সমান হতে লক্ষ্য আর স্টপের মধ্যে অন্তত ৩৩% বার লক্ষ্য আগে লাগা দরকার।"] if hs["n"] >= 5
                 else ["গত ৫ বছরে এই স্টকে এই প্যাটার্ন মাত্র %d বার হয়েছে। নমুনা এত কম যে ইতিহাস দেখে ভরসা করা যায় না।" % hs["n"]])),
-            ("ট্রেড পরিকল্পনা", ["**কিভাবে ঢুকবেন:** ক্যান্ডেল দেখেই কিনবেন না। **পরের দিন দাম এই ক্যান্ডেলের হাই (%s) পার করলে তবেই** কিনবেন। পার না করলে ট্রেড বাদ।" % rs(p["h"])]
+            ("ট্রেড পরিকল্পনা", [entry_txt]
              + (["**আজ শুক্রবার:** সোমবারে গ্যাপ-ডাউনের ঝুঁকি থাকে। শুক্রবার রাতে আমেরিকার বাজার আর সপ্তাহান্তের খবর দেখে নিন। সবচেয়ে নিরাপদ হলো সোমবার দাম হাই পার হলে ঢোকা।"] if p["friday"] else [])
              + (plan_lines(q, e, s_, t, cfg, " (ক্যান্ডেলের হাইয়ের সামান্য ওপরে)") if q >= 1 else ["ঝুঁকির বাজেটে একটা শেয়ারও কেনা যায় না। সাইডবারে ঝুঁকি বাড়ান বা এই স্টক বাদ দিন।"])
-             + ["স্টপ ক্যান্ডেলের লো-র সামান্য নিচে। দাম এর নিচে গেলে প্যাটার্ন ব্যর্থ, তাই বেরিয়ে যাবেন।"]),
+             + ["স্টপ ক্যান্ডেলের লো-র সামান্য নিচে। **এক্সিট নিয়ম:** %s ক্লোজ ক্যান্ডেলের লো (%s)-র নিচে হলে স্টপের আগেই বেরিয়ে যাবেন: প্যাটার্ন ব্যর্থ।" % ("সাপ্তাহিক" if p["weekly"] else "দৈনিক", rs(p["l"]))]),
             ("কী ভুল হতে পারে", [
                 "• কোনো প্যাটার্নই নিশ্চিত নয়। স্কোর বেশি হলেও পরের দিন দাম নামতে পারে।",
                 "• খারাপ খবর বা বাজার পতনে সাপোর্টও ভেঙে যায়।",
                 "• গ্যাপ-ডাউন হলে স্টপের নিচে বিক্রি হবে, ক্ষতি হিসাবের চেয়ে বেশি হতে পারে।",
                 "• ডেটা Yahoo থেকে আসে, বিলম্বিত হতে পারে। কেনার আগে লাইভ চার্ট বোতামে চেপে মিলিয়ে নিন।"]),
         ]
-        short = {"সারাংশ": "🔊 সারাংশ", "সাপ্তাহিক চার্ট কী বলছে": "🔊 সাপ্তাহিক", "ভলিউম বিশ্লেষণ: ক্রেতা না বিক্রেতা সক্রিয়": "🔊 ভলিউম",
-                 "চেকলিস্ট: কোন শর্ত মিলেছে": "🔊 চেকলিস্ট", "এই স্টকের নিজের ইতিহাস": "🔊 ইতিহাস", "ট্রেড পরিকল্পনা": "🔊 পরিকল্পনা"}
+        if p["weekly"]:
+            secs = [(t_, ls if t_.startswith(("ক্যান্ডেলের ভেতরে", "ট্রেড পরিকল্পনা")) else [uni(x) for x in ls]) for t_, ls in secs]
+        pref = [("সারাংশ", "🔊 সারাংশ"), ("সাপ্তাহিক চার্ট", "🔊 সাপ্তাহিক"), ("ভলিউম", "🔊 ভলিউম"), ("ক্যান্ডেলের ভেতরে", "🔊 ভেতরের বিশ্লেষণ"),
+                ("চেকলিস্ট", "🔊 চেকলিস্ট"), ("এই স্টকের নিজের ইতিহাস", "🔊 ইতিহাস"), ("ট্রেড পরিকল্পনা", "🔊 পরিকল্পনা")]
         full = " ".join(t_ + "। " + " ".join(ls) for t_, ls in secs)
-        speaker_multi([("🔊 পুরোটা শুনুন", full)] + [(short[t_], t_ + "। " + " ".join(ls)) for t_, ls in secs if t_ in short])
+        items = [("🔊 পুরোটা শুনুন", full)]
+        for t_, ls in secs:
+            lb = next((v for k, v in pref if t_.startswith(k)), None)
+            if lb:
+                items.append((lb, t_ + "। " + " ".join(ls)))
+        speaker_multi(items)
         for t_, ls in secs:
             st.markdown("#### " + t_)
             st.markdown("\n\n".join(ls))
@@ -612,9 +743,9 @@ def show_stock(p, cfg):
         wick = base.mark_rule().encode(y=alt.Y("Low:Q", scale=alt.Scale(zero=False), title=None), y2="High:Q")
         bars = base.mark_bar(size=5).encode(y="Open:Q", y2="Close:Q")
         lvl = alt.Chart(pd.DataFrame({"y": [sg["lvl"]]})).mark_rule(strokeDash=[4, 4], color="#888").encode(y="y:Q")
-        st.markdown("#### দৈনিক চার্ট")
+        st.markdown("#### " + ("সাপ্তাহিক ক্যান্ডেল চার্ট" if p["weekly"] else "দৈনিক চার্ট"))
         st.altair_chart(alt.layer(wick, bars, lvl).properties(height=240), use_container_width=True)
-        st.caption("ধূসর ড্যাশ রেখা: সাপোর্ট লেভেল। শেষ ৪৫ দিনের ক্যান্ডেল।")
+        st.caption("ধূসর ড্যাশ রেখা: সাপোর্ট লেভেল। শেষ ৪৫ %s ক্যান্ডেল।" % ("সপ্তাহের" if p["weekly"] else "দিনের"))
         if wk:
             wd = pd.DataFrame({"সাপ্তাহিক ক্লোজ": wk["w"].Close, "১০ সপ্তাহের গড়": wk["ema10"], "৩০ সপ্তাহের গড়": wk["ema30"]}).iloc[-52:].reset_index()
             wd.columns = ["তারিখ"] + list(wd.columns[1:])
@@ -654,6 +785,7 @@ def main():
             "min_turnover_cr": st.number_input("ন্যূনতম গড় লেনদেন (₹ কোটি/দিন)", 0.0, 100.0, 2.0, 1.0),
             "need_trend": st.checkbox("শুধু সাপ্তাহিক ট্রেন্ড ওপরমুখী স্টক", True),
             "detail_n": st.slider("সবচেয়ে ভালো কয়টার বিস্তারিত বিশ্লেষণ", 5, 60, 30, 5),
+            "need_inside": st.checkbox("শুধু ভেতরের বিশ্লেষণে মাঝারি বা শক্তিশালী", False),
         }
         min_score = st.slider("ন্যূনতম স্কোর দেখানো", 0, 90, 40, 5)
     with st.expander("প্যাটার্নের নাম ও অন্য সাইটে তালিকা দেখুন"):
@@ -664,6 +796,8 @@ def main():
             cols = st.columns(len(ls))
             for cc, (lab, url) in zip(cols, ls):
                 cc.link_button(lab, url)
+    cfg["tf"] = st.radio("টাইম ফ্রেম (কোন ক্যান্ডেলে প্যাটার্ন খুঁজবে)", ["দৈনিক", "সাপ্তাহিক"], horizontal=True)
+    wmode = cfg["tf"] == "সাপ্তাহিক"
     lst = st.selectbox("তালিকা", list(NSE_LISTS) + [ALL_KEY])
     names = nse_list(lst)
     if not names:
@@ -693,14 +827,14 @@ def main():
             run_scan(symbols, cfg)
     found = st.session_state.get("found", {})
     if st.session_state.get("scanned"):
-        st.success("স্ক্যানিং সম্পন্ন! এ পর্যন্ত %d টা স্টক দেখা হয়েছে, বাছাই হয়েছে %d টা।" % (len(st.session_state["scanned"]), len(found)))
+        st.success("স্ক্যানিং সম্পন্ন! এ পর্যন্ত %d টা স্টক দেখা হয়েছে, বাছাই হয়েছে %d টা।" % (len(st.session_state["scanned"]), len([q for q in found.values() if q["weekly"] == wmode])))
         t = st.session_state["stats"]
         st.caption("বাদ পড়েছে: ডেটা নেই %d, লেনদেন কম %d, প্যাটার্ন নেই %d, সাপ্তাহিক ট্রেন্ড ওপরমুখী নয় %d।" % (t["no_data"], t["illiquid"], t["no_pattern"], t["no_trend"]))
         if st.button("সব ফল মুছুন"):
             for k in ("found", "others", "scanned", "stats"):
                 st.session_state.pop(k, None)
             st.rerun()
-    shown = sorted([p for p in found.values() if p["score"] >= min_score], key=lambda p: -p["score"])
+    shown = sorted([p for p in found.values() if p["weekly"] == wmode and p["score"] >= min_score and (not cfg["need_inside"] or p["ins"]["rank"] >= 2)], key=lambda p: -p["score"])
     if found and not shown:
         st.info("কোনো স্টকের স্কোর %d এর ওপরে নয়। সাইডবারে ন্যূনতম স্কোর কমিয়ে দেখুন।" % min_score)
     if shown:
